@@ -21,6 +21,28 @@ pub struct BridgeAttestation {
     pub timestamp: u64,
 }
 
+// ── Cross-chain repayment settlement ─────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrossChainRepaymentMetadata {
+    /// Canonical loan identifier on the origin chain.
+    pub loan_id: u64,
+    /// Borrower address (canonical identifier across chains in this contract).
+    pub borrower: Address,
+    /// Origin chain id.
+    pub origin_chain: u32,
+    /// Destination chain id.
+    pub destination_chain: u32,
+    /// Repayment amount on origin (principal + yield if fully repaid, in stroops).
+    pub payment_amount: i128,
+    /// Cumulative principal+yield repaid after this settlement (for analytics).
+    pub cumulative_repaid: i128,
+    /// Timestamp of the repayment on origin.
+    pub repayment_timestamp: u64,
+}
+
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrossChainLoanMetadata {
@@ -63,7 +85,11 @@ enum CrossChainKey {
     LoanSettlement(u32, u64),
     Reputation(Address),
     ReputationVersion(Address),
+    /// (origin_chain, nonce) idempotency already tracked via UsedNonce.
+    /// Additional key reserved for future settlement indexing.
+    RepaymentSettlement(Address, u64), // (borrower, repayment_nonce)
 }
+
 
 /// Register a new cross-chain bridge. Requires admin approval.
 /// Fails with `BridgeAlreadyRegistered` if a bridge for `chain_id` already exists.
@@ -235,6 +261,7 @@ pub fn validate_bridge_attestation(
 /// canonical `(origin_chain, loan_id)` settlement slot.
 #[allow(deprecated)]
 pub fn mirror_loan_to_chain(
+
     env: Env,
     metadata: CrossChainLoanMetadata,
     attestation: BridgeAttestation,
@@ -319,6 +346,70 @@ pub fn is_bridge_nonce_used(env: Env, origin_chain: u32, nonce: u64) -> bool {
         .persistent()
         .has(&CrossChainKey::UsedNonce(origin_chain, nonce))
 }
+
+/// Atomically settle an on-origin-chain repayment on this destination chain.
+///
+/// - Verifies bridge attestation signature + freshness (no nonce consumption).
+/// - Consumes the origin-chain nonce atomically to make the settlement idempotent.
+/// - Performs token settlement on the destination chain by executing the standard
+///   `loan::repay` logic for the canonical `borrower` identifier.
+pub fn atomic_cross_chain_repay(
+    env: Env,
+    oracle: Address,
+    metadata: CrossChainRepaymentMetadata,
+    attestation: BridgeAttestation,
+) -> Result<(), ContractError> {
+    // Validate attestation first (read-only; must not consume nonce).
+    verify_bridge_attestation(
+        &env,
+        &CrossChainLoanMetadata {
+            loan_id: metadata.loan_id,
+            borrower: metadata.borrower.clone(),
+            origin_chain: metadata.origin_chain,
+            destination_chain: metadata.destination_chain,
+            repayment_history: Vec::new(&env),
+            defaults: 0,
+            reputation_score: 0,
+        },
+        &attestation,
+    )?;
+
+    // Consume nonce only after attestation verification succeeds.
+    env.storage().persistent().set(
+        &CrossChainKey::UsedNonce(metadata.origin_chain, attestation.nonce),
+        &true,
+    );
+
+    // Extra replay guard (idempotency marker per (borrower, nonce)).
+    let settlement_marker =
+        CrossChainKey::RepaymentSettlement(metadata.borrower.clone(), attestation.nonce);
+    if env.storage().persistent().has(&settlement_marker) {
+        return Err(ContractError::RelayReplayDetected);
+    }
+    env.storage().persistent().set(&settlement_marker, &true);
+
+
+    // Authorization gate: only the configured bridge/oracle account may settle.
+    oracle.require_auth();
+
+    // Execute repayment accounting + voucher token settlement on destination chain.
+    crate::loan::repay(env.clone(), metadata.borrower.clone(), metadata.payment_amount)?;
+
+    env.events().publish(
+        (soroban_sdk::symbol_short!("bridge"), soroban_sdk::symbol_short!("repay_settled")),
+        (
+            metadata.origin_chain,
+            metadata.destination_chain,
+            metadata.loan_id,
+            metadata.borrower,
+            metadata.payment_amount,
+            attestation.nonce,
+        ),
+    );
+
+    Ok(())
+}
+
 
 #[cfg(test)]
 mod tests {

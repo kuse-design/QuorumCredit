@@ -36,7 +36,8 @@ pub mod liquidity_rebalance;
 
 pub use errors::ContractError;
 pub use types::*;
-pub use cross_chain::{BridgeAttestation, BridgeAttestationPayload, CrossChainLoanMetadata, UnifiedReputation};
+pub use cross_chain::{BridgeAttestation, BridgeAttestationPayload, CrossChainLoanMetadata, CrossChainRepaymentMetadata, UnifiedReputation};
+
 pub use cross_chain_relay::{RelayAttestation, RelayEvent};
 
 #[cfg(test)]
@@ -2146,6 +2147,17 @@ impl QuorumCreditContract {
     pub fn is_bridge_nonce_used(env: Env, origin_chain: u32, nonce: u64) -> bool {
         cross_chain::is_bridge_nonce_used(env, origin_chain, nonce)
     }
+
+    /// Atomic Cross-Chain Repayment settlement via bridge-signed attestation.
+    pub fn atomic_cross_chain_repay(
+        env: Env,
+        oracle: Address,
+        metadata: CrossChainRepaymentMetadata,
+        attestation: BridgeAttestation,
+    ) -> Result<(), ContractError> {
+        cross_chain::atomic_cross_chain_repay(env, oracle, metadata, attestation)
+    }
+
 
     // ── Issue #969 (#86): Cross-Chain Event Relay ─────────────────────────────
 
